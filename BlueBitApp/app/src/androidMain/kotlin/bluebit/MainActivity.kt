@@ -32,6 +32,13 @@ import bluebit.core.provider.ProviderContext
 import bluebit.core.provider.ProviderDiagnostic
 import bluebit.core.provider.ProviderRegistry
 import bluebit.core.ui.screens.DiagnosticAction
+import bluebit.core.ui.screens.ProtocolIntelligenceData
+import bluebit.fitbit.protocol.CoapObservationStore
+import bluebit.fitbit.protocol.CoapProbeOutcome
+import bluebit.fitbit.protocol.DeviceModel
+import bluebit.fitbit.protocol.ProtocolDiagnosticsContext
+import bluebit.fitbit.protocol.CoapResponseClassifier
+import bluebit.fitbit.protocol.CoapMethod
 import bluebit.core.ui.screens.DeveloperDiagnosticsScreen
 import bluebit.core.pairing.PairedDeviceCoordinator
 import bluebit.core.permissions.DevicePermissionPolicy
@@ -103,6 +110,10 @@ class MainActivity : ComponentActivity() {
     private val bondState = mutableStateOf("UNKNOWN")
     private val isDiagnosticLogging = mutableStateOf(false)
     private val lastCoapReadOnlyResult = mutableStateOf<CoapReadOnlyResult?>(null)
+    /** Payload-free CoAP observation log for the Protocol Intelligence diagnostics section. */
+    private val protocolObservationStore = CoapObservationStore { System.currentTimeMillis() }
+    /** Bumped after diagnostics that push into [protocolObservationStore] so the UI recomposes. */
+    private val protocolDiagnosticsRevision = mutableStateOf(0)
     private var bondDeferred: CompletableDeferred<Boolean>? = null
 
     /** Classifies permission results; notification permission never blocks BLE features. */
@@ -353,8 +364,22 @@ class MainActivity : ComponentActivity() {
                                     val device = adapter.getRemoteDevice(address)
                                     lifecycleScope.launch {
                                         val result = coapReadOnlyProbe.runProbe(device)
-                                        lastCoapReadOnlyResult.value = result
-                                        Log.i("BlueBit", "COAP_READONLY_PROBE result=$result")
+                        lastCoapReadOnlyResult.value = result
+                        result.responseCode?.let { code ->
+                            CoapResponseClassifier.classify(code)?.let { classified ->
+                                protocolObservationStore.record(
+                                    model = DeviceModel.INSPIRE_3,
+                                    deviceId = address,
+                                    path = "/.well-known/core",
+                                    method = CoapMethod.GET,
+                                    response = classified,
+                                    responseSizeBytes = result.responseLength.takeIf { it > 0 },
+                                    error = result.error,
+                                )
+                            }
+                        }
+                        protocolDiagnosticsRevision.value += 1
+                        Log.i("BlueBit", "COAP_READONLY_PROBE result=$result")
                                     }
                                 } catch (e: Exception) {
                                     Log.e("BlueBit", "COAP_READONLY_PROBE failed: $address", e)
@@ -608,6 +633,27 @@ class MainActivity : ComponentActivity() {
                             },
                             actions = diagnosticActions,
                             onBack = onBack,
+                            protocolIntelligence = ProtocolIntelligenceData(
+                                context = ProtocolDiagnosticsContext(
+                                    deviceName = pairingDeviceName.value.takeIf { it.isNotBlank() },
+                                    deviceId = pairingDeviceAddress.value.takeIf { it.isNotBlank() },
+                                    model = DeviceModel.fromDeviceName(pairingDeviceName.value),
+                                    firmwareVersion = null,
+                                ),
+                                observationStore = protocolObservationStore,
+                                gattReport = gattDiagnostic.lastDiscoveryReport,
+                                lastCoapProbe = lastCoapReadOnlyResult.value?.let { probe ->
+                                    CoapProbeOutcome(
+                                        success = probe.success,
+                                        dtlsEstablished = probe.dtlsEstablished,
+                                        coapSuccess = probe.coapSuccess,
+                                        responseCode = probe.responseCode,
+                                        responseLength = probe.responseLength,
+                                        error = probe.error,
+                                    )
+                                },
+                                presentStore = protocolDiagnosticsRevision.value > 0,
+                            ),
                         )
                     },
                 )

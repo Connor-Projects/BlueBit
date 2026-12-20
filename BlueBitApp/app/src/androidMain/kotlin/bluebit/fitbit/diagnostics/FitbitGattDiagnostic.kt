@@ -10,6 +10,13 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import bluebit.fitbit.protocol.GattCharacteristicInfo
+import bluebit.fitbit.protocol.GattDatabaseSnapshot
+import bluebit.fitbit.protocol.GattDescriptorInfo
+import bluebit.fitbit.protocol.GattDiscoveryAnalyzer
+import bluebit.fitbit.protocol.GattDiscoveryReport
+import bluebit.fitbit.protocol.GattServiceInfo
+import bluebit.fitbit.protocol.Inspire3GattNotes
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,6 +37,14 @@ class FitbitGattDiagnostic(private val context: Context) {
     private var deviceAddress: String? = null
     private val operationMutex = Mutex()
     private var pendingDiscovery: CompletableDeferred<Boolean>? = null
+
+    /**
+     * Structured result of the last successful discovery, classified with the Inspire 3
+     * UUID catalog. Read-only: no characteristic is read or written by this diagnostic.
+     */
+    @Volatile
+    var lastDiscoveryReport: GattDiscoveryReport? = null
+        private set
 
     /**
      * Connect to the given device, discover services, and log the complete GATT database.
@@ -126,6 +141,10 @@ class FitbitGattDiagnostic(private val context: Context) {
         Log.i(TAG, "  Services: ${services.size}")
         Log.i(TAG, "")
 
+        val report = GattDiscoveryAnalyzer.analyze(snapshotGattDatabase(gatt.device?.name, services))
+        lastDiscoveryReport = report
+        logStructuredReport(report)
+
         services.forEachIndexed { svcIndex, service ->
             val type = when (service.type) {
                 BluetoothGattService.SERVICE_TYPE_PRIMARY -> "PRIMARY"
@@ -156,6 +175,51 @@ class FitbitGattDiagnostic(private val context: Context) {
 
         Log.i(TAG, "========== END DEVICE GATT DATABASE ==========")
         Log.i(TAG, "")
+    }
+
+    private fun snapshotGattDatabase(deviceName: String?, services: List<BluetoothGattService>): GattDatabaseSnapshot =
+        GattDatabaseSnapshot(
+            deviceName = deviceName,
+            services = services.map { service ->
+                GattServiceInfo(
+                    uuid = service.uuid.toString(),
+                    type = service.type,
+                    characteristics = service.characteristics.map { characteristic ->
+                        GattCharacteristicInfo(
+                            uuid = characteristic.uuid.toString(),
+                            properties = characteristic.properties,
+                            permissions = characteristic.permissions,
+                            descriptors = characteristic.descriptors.map { descriptor ->
+                                GattDescriptorInfo(descriptor.uuid.toString(), descriptor.permissions)
+                            },
+                        )
+                    },
+                )
+            },
+        )
+
+    private fun logStructuredReport(report: GattDiscoveryReport) {
+        Log.i(TAG, "========== STRUCTURED GATT DIAGNOSTICS ==========")
+        for (ch in report.characteristics) {
+            val classification = when {
+                ch.known -> "KNOWN evidence=${ch.evidenceStatus} label=${ch.label ?: "unlabelled"}"
+                ch.evidenceLimited -> "EVIDENCE_LIMITED evidence=UNKNOWN label=unknown"
+                else -> "UNKNOWN"
+            }
+            Log.i(
+                TAG,
+                "GATT_CHAR uuid=${ch.uuid} service=${ch.serviceUuid} properties=${ch.propertyDescription} " +
+                    "permissions=${decodePermissions(ch.permissions)} cccd=${ch.cccdPresent} classification=$classification" +
+                    (ch.observedPropertiesSummary?.let { " observedSummary=[$it]" } ?: "") +
+                    (if (ch.evidenceSource != null) " source=${ch.evidenceSource}" else ""),
+            )
+        }
+        for (uuid in report.unknownServices) Log.i(TAG, "GATT_UNKNOWN_SERVICE uuid=$uuid")
+        for (note in Inspire3GattNotes.NOTES) {
+            Log.i(TAG, "GATT_EVIDENCE topic=${note.topic} confidence=${note.confidence} statement=${note.statement}")
+        }
+        Log.i(TAG, "GATT_DIAGNOSTIC_READ_ONLY no characteristic read or written by this diagnostic")
+        Log.i(TAG, "========== END STRUCTURED GATT DIAGNOSTICS ==========")
     }
 
     fun disconnect() {
