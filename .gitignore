@@ -33,6 +33,15 @@ fitbit_logcat_*.txt
 /prototype_analysis/tmp-dex/
 *.bak
 
+# Local Python virtualenv for Frida tooling
+/.venv-frida16/
+
+# Third-party SDK checkout (separate repo; app consumes the Maven artifacts)
+/FitCloudPro-SDK-Android/
+
+# Decompiled FitCloudPro APK output (regenerable from research/fitcloud-apk APKs)
+/research/fitcloud-apk/decompiled/
+
 # Bulk logcat captures (kept locally; hash-recorded in reports)
 prototype_analysis/captured-logs/
 prototype_analysis/phase19/captures/phase19_probe_run_2026-10-25_2320.logcat.txt
