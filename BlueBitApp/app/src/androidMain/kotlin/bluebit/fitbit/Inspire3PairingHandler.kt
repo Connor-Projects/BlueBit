@@ -7,11 +7,13 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import android.util.Log
 import bluebit.core.bluetooth.BleLogTag
 import bluebit.core.bluetooth.bleLogWatchdog
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 import java.io.File
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
@@ -52,6 +54,12 @@ class Inspire3PairingHandler(private val context: Context) {
         private val GATTLINK_TRANSMIT = UUID.fromString("ABBAFF02-E56A-484C-B832-8B17CF6CBFE8")
         private val CCC_DESCRIPTOR = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
 
+        // Generic Attribute (Service Changed) is enabled by both the official app and the
+        // existing GoldenGate diagnostics before Gattlink/DTLS startup.
+        private val GENERIC_ATTRIBUTE_SERVICE = UUID.fromString("00001801-0000-1000-8000-00805F9B34FB")
+        private val SERVICE_CHANGED_CHAR = UUID.fromString("00002A05-0000-1000-8000-00805F9B34FB")
+        private const val GOLDEN_GATE_REQUESTED_MTU = 185
+
         // Gattlink control packet types
         private const val GATTLINK_CONTROL_RESET_REQUEST: Byte = 0x80.toByte()
         private const val GATTLINK_CONTROL_RESET_COMPLETE: Byte = 0x81.toByte()
@@ -74,12 +82,22 @@ class Inspire3PairingHandler(private val context: Context) {
         private const val READ_TIMEOUT_MS = 10000L
         private const val WRITE_TIMEOUT_MS = 10000L
         private const val ENABLE_NOTIFICATION_TIMEOUT_MS = 10000L
+        private const val TX_STATUS_TRANSPORT_FAILED = 133
     }
 
     private var gatt: BluetoothGatt? = null
     private var gattCacheService: android.bluetooth.BluetoothGattService? = null
     private var notificationCount = 0
     private var notifiedBytes = 0
+
+    @Volatile
+    private var negotiatedMtu = 23
+
+    @Volatile
+    private var serviceChangedCccPending = false
+
+    /** Negotiated ATT MTU for the live GATT connection; Android default is 23. */
+    fun negotiatedMtu(): Int = negotiatedMtu
 
     // Frame dump state
     private var pairingStartTime: Long = 0L
@@ -89,6 +107,13 @@ class Inspire3PairingHandler(private val context: Context) {
     // Reset handshake state (volatile because callbacks run on binder thread)
     @Volatile
     private var resetRequestReceived = false
+
+    // Optional production-session hooks. When attached, all ABBAFF02 notifications are routed
+    // to the session without logging payload bytes and ABBAFF01 writes are completed through
+    // the serialized TX path. Pairing control traffic retains the existing reset handshake.
+    private val sessionLock = Any()
+    private var sessionNotificationSink: ((ByteArray) -> Unit)? = null
+    private var sessionWriteCompletion: ((Int) -> Unit)? = null
 
     /**
      * Run the Gattlink cache validation pairing sequence with reset handshake.
@@ -101,7 +126,17 @@ class Inspire3PairingHandler(private val context: Context) {
     suspend fun pairDevice(
         device: BluetoothDevice,
         extraCaptureMs: Long = 0L,
+        ownerToken: Any? = null,
     ): Boolean {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(ownerToken)) {
+            val owner = Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"
+            Log.w(TAG, "PAIRING_BLOCKED: Inspire 3 peripheral ${device.address} is owned by $owner")
+            bleLogWatchdog.error(
+                BleLogTag.CONNECTION,
+                "INSPIRE3_PAIRING_BLOCKED: address=${device.address}, owner=$owner",
+            )
+            return false
+        }
         return withContext(Dispatchers.Main) {
             try {
                 Log.i(TAG, "========================================")
@@ -117,9 +152,11 @@ class Inspire3PairingHandler(private val context: Context) {
                 // Clean up any stale connection
                 disconnect()
                 resetRequestReceived = false
+                serviceChangedCccPending = false
 
                 val connectedDeferred = CompletableDeferred<Boolean>()
                 val servicesDiscoveredDeferred = CompletableDeferred<Boolean>()
+                val serviceChangedEnabledDeferred = CompletableDeferred<Boolean>()
                 val readDeferred = CompletableDeferred<Boolean>()
                 val writeDeferred = CompletableDeferred<Boolean>()
                 val notificationsEnabledDeferred = CompletableDeferred<Boolean>()
@@ -139,9 +176,13 @@ class Inspire3PairingHandler(private val context: Context) {
                         Log.i(TAG, "BLE_CONNECT state=$stateName status=$status")
 
                         if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                            Log.i(TAG, "GATT_CONNECTED: requesting service discovery")
+                            Log.i(TAG, "GATT_CONNECTED: requesting MTU=$GOLDEN_GATE_REQUESTED_MTU")
                             bleLogWatchdog.info(BleLogTag.CONNECTION, "INSPIRE3_HANDLER_GATT_CONNECTED: address=${device.address}")
-                            gatt.discoverServices()
+                            val mtuRequested = gatt.requestMtu(GOLDEN_GATE_REQUESTED_MTU)
+                            Log.i(TAG, "MTU_REQUEST result=$mtuRequested requested=$GOLDEN_GATE_REQUESTED_MTU")
+                            if (!mtuRequested) {
+                                gatt.discoverServices()
+                            }
                             connectedDeferred.complete(true)
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             bleLogWatchdog.error(BleLogTag.CONNECTION, "INSPIRE3_HANDLER_GATT_DISCONNECTED: address=${device.address}, status=$status")
@@ -157,12 +198,19 @@ class Inspire3PairingHandler(private val context: Context) {
                             }
                             connectedDeferred.complete(false)
                             servicesDiscoveredDeferred.complete(false)
+                            serviceChangedEnabledDeferred.complete(false)
                             readDeferred.complete(false)
                             writeDeferred.complete(false)
                             notificationsEnabledDeferred.complete(false)
                             resetCompleteDeferred.complete(false)
                             disconnectDeferred.complete(false)
                         }
+                    }
+
+                    override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                        negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
+                        Log.i(TAG, "MTU_CHANGED mtu=$mtu status=$status negotiated=$negotiatedMtu")
+                        gatt.discoverServices()
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -193,16 +241,7 @@ class Inspire3PairingHandler(private val context: Context) {
                         Log.i(TAG, "EPHEMERAL_POINTER_FOUND: ${pointerChar.uuid}")
                         bleLogWatchdog.info(BleLogTag.GATT_READ, "INSPIRE3_HANDLER_EPHEMERAL_POINTER_FOUND: address=${device.address}")
                         servicesDiscoveredDeferred.complete(true)
-
-                        // Step: read ephemeral pointer
-                        Log.i(TAG, "AC2F0145_READ_START")
-                        val readResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            gatt.readCharacteristic(pointerChar)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            gatt.readCharacteristic(pointerChar)
-                        }
-                        Log.i(TAG, "READ_REQUESTED result=$readResult")
+                        enableServiceChangedIndications(gatt, serviceChangedEnabledDeferred)
                     }
 
                     override fun onCharacteristicRead(
@@ -259,6 +298,11 @@ class Inspire3PairingHandler(private val context: Context) {
                     ) {
                         when (characteristic.uuid) {
                             GATTLINK_RECEIVE -> {
+                                val sessionCompletion = synchronized(sessionLock) { sessionWriteCompletion }
+                                if (sessionCompletion != null) {
+                                    sessionCompletion(status)
+                                    return
+                                }
                                 // RESET_COMPLETE write
                                 if (status == BluetoothGatt.GATT_SUCCESS) {
                                     Log.i(TAG, "RESET_COMPLETE_SENT")
@@ -287,6 +331,12 @@ class Inspire3PairingHandler(private val context: Context) {
 
                     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
                         if (descriptor.uuid == CCC_DESCRIPTOR) {
+                            if (serviceChangedCccPending && !serviceChangedEnabledDeferred.isCompleted) {
+                                serviceChangedCccPending = false
+                                Log.i(TAG, "SERVICE_CHANGED_CCC_RESULT status=$status")
+                                serviceChangedEnabledDeferred.complete(status == BluetoothGatt.GATT_SUCCESS)
+                                return
+                            }
                             Log.i(TAG, "CCC_WRITE_RESULT status=$status")
                             if (status == BluetoothGatt.GATT_SUCCESS) {
                                 Log.i(TAG, "NOTIFICATIONS_ENABLED")
@@ -305,6 +355,11 @@ class Inspire3PairingHandler(private val context: Context) {
                         value: ByteArray,
                     ) {
                         if (characteristic.uuid == GATTLINK_TRANSMIT) {
+                            val sessionSink = synchronized(sessionLock) { sessionNotificationSink }
+                            if (sessionSink != null) {
+                                sessionSink(value)
+                                return
+                            }
                             notificationCount++
                             notifiedBytes += value.size
                             val fullHex = value.joinToString("") { "%02X".format(it) }
@@ -386,7 +441,38 @@ class Inspire3PairingHandler(private val context: Context) {
                     return@withContext false
                 }
 
+                // Step 2b: enable Service Changed indications (official app + diagnostic parity).
+                val serviceChangedEnabled = withTimeoutOrNull(ENABLE_NOTIFICATION_TIMEOUT_MS) {
+                    serviceChangedEnabledDeferred.await()
+                } == true
+                if (!serviceChangedEnabled) {
+                    Log.w(TAG, "SERVICE_CHANGED_NOT_ENABLED: continuing")
+                }
+
                 // Step 3: read AC2F0145
+                val activeGatt = gatt
+                val pointerChar = activeGatt
+                    ?.getService(GATT_CACHE_SERVICE)
+                    ?.getCharacteristic(EPHEMERAL_POINTER)
+                if (activeGatt == null || pointerChar == null) {
+                    Log.e(TAG, "ERROR_EPHEMERAL_POINTER_NOT_FOUND: $EPHEMERAL_POINTER")
+                    bleLogWatchdog.error(BleLogTag.GATT_READ, "INSPIRE3_HANDLER_EPHEMERAL_POINTER_MISSING: address=${device.address}")
+                    disconnect()
+                    return@withContext false
+                }
+                Log.i(TAG, "AC2F0145_READ_START")
+                val readRequested = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    activeGatt.readCharacteristic(pointerChar)
+                } else {
+                    @Suppress("DEPRECATION")
+                    activeGatt.readCharacteristic(pointerChar)
+                }
+                Log.i(TAG, "READ_REQUESTED result=$readRequested")
+                if (!readRequested) {
+                    Log.e(TAG, "ERROR_READ_REQUEST_REJECTED")
+                    disconnect()
+                    return@withContext false
+                }
                 val readOk = withTimeoutOrNull(READ_TIMEOUT_MS) { readDeferred.await() } == true
                 if (!readOk) {
                     Log.e(TAG, "ERROR_READ_FAILED")
@@ -448,6 +534,42 @@ class Inspire3PairingHandler(private val context: Context) {
             } finally {
                 flushDump()
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun enableServiceChangedIndications(
+        gatt: BluetoothGatt,
+        deferred: CompletableDeferred<Boolean>,
+    ) {
+        val service = gatt.getService(GENERIC_ATTRIBUTE_SERVICE)
+        val serviceChangedChar = service?.getCharacteristic(SERVICE_CHANGED_CHAR)
+        if (serviceChangedChar == null) {
+            Log.w(TAG, "SERVICE_CHANGED_NOT_FOUND: $SERVICE_CHANGED_CHAR")
+            deferred.complete(true)
+            return
+        }
+        val notifOk = gatt.setCharacteristicNotification(serviceChangedChar, true)
+        Log.i(TAG, "SERVICE_CHANGED_NOTIFY_ENABLE=$notifOk")
+        val ccc = serviceChangedChar.getDescriptor(CCC_DESCRIPTOR)
+        if (ccc == null) {
+            Log.w(TAG, "SERVICE_CHANGED_CCC_NOT_FOUND")
+            deferred.complete(true)
+            return
+        }
+        serviceChangedCccPending = true
+        val queued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            gatt.writeDescriptor(ccc, byteArrayOf(0x02, 0x00)) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            ccc.value = byteArrayOf(0x02, 0x00)
+            @Suppress("DEPRECATION")
+            gatt.writeDescriptor(ccc)
+        }
+        Log.i(TAG, "SERVICE_CHANGED_CCC_QUEUED result=$queued")
+        if (!queued) {
+            serviceChangedCccPending = false
+            deferred.complete(false)
         }
     }
 
@@ -535,9 +657,62 @@ class Inspire3PairingHandler(private val context: Context) {
         Log.i(TAG, "RESET_COMPLETE_WRITE_QUEUED result=$writeResult")
     }
 
+    /**
+     * Attach the production session to this single GATT owner. After attachment, incoming
+     * Gattlink frames route only to the session and writes complete through the serialized
+     * TX pipeline; no payload bytes are logged or retained here.
+     */
+    fun attachSession(
+        onNotification: (ByteArray) -> Unit,
+        onWriteComplete: (Int) -> Unit,
+    ) {
+        synchronized(sessionLock) {
+            sessionNotificationSink = onNotification
+            sessionWriteCompletion = onWriteComplete
+        }
+        Log.i(TAG, "SESSION_ATTACHED: address=${gatt?.device?.address ?: "unknown"}")
+    }
+
+    fun detachSession() {
+        synchronized(sessionLock) {
+            sessionNotificationSink = null
+            sessionWriteCompletion = null
+        }
+        Log.i(TAG, "SESSION_DETACHED")
+    }
+
+    /**
+     * Serializer submission callback for production session TX. Only invoked by
+     * [bluebit.fitbit.session.Inspire3GattlinkTxPipeline]; never log payload bytes here.
+     */
+    @SuppressLint("MissingPermission")
+    internal fun submitSerializedWrite(seq: Int, data: ByteArray): Int {
+        val g = gatt ?: return TX_STATUS_TRANSPORT_FAILED
+        val receiveChar = g.getService(GATTLINK_SERVICE)?.getCharacteristic(GATTLINK_RECEIVE)
+        if (receiveChar == null) {
+            Log.e(TAG, "TX_SUBMIT seq=$seq FAILED: receive characteristic missing")
+            return TX_STATUS_TRANSPORT_FAILED
+        }
+        Log.i(TAG, "TX_SUBMIT seq=$seq bytes=${data.size} -> ABBAFF01 type=DEFAULT")
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(receiveChar, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        } else {
+            @Suppress("DEPRECATION")
+            receiveChar.value = data
+            @Suppress("DEPRECATION")
+            receiveChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            @Suppress("DEPRECATION")
+            if (g.writeCharacteristic(receiveChar)) BluetoothGatt.GATT_SUCCESS else TX_STATUS_TRANSPORT_FAILED
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect() {
         Log.i(TAG, "DISCONNECTING")
+        synchronized(sessionLock) {
+            sessionNotificationSink = null
+            sessionWriteCompletion = null
+        }
         try {
             gatt?.disconnect()
         } catch (_: Exception) {}
@@ -548,6 +723,8 @@ class Inspire3PairingHandler(private val context: Context) {
         gattCacheService = null
         notificationCount = 0
         notifiedBytes = 0
+        negotiatedMtu = 23
+        serviceChangedCccPending = false
         resetRequestReceived = false
     }
 

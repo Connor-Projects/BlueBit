@@ -1,6 +1,7 @@
 package com.fitbit.goldengate.bindings.coap
 
 import android.util.Log
+import bluebit.fitbit.protocol.withCoapListenerCleanup
 import com.fitbit.goldengate.bindings.DataSinkDataSource
 import com.fitbit.goldengate.bindings.GoldenGateNativeException
 import com.fitbit.goldengate.bindings.NativeReference
@@ -109,22 +110,26 @@ class CoapEndpoint : NativeReferenceWithCallback {
             )
         }
 
-        val forceNonBlockwise = request.getForceNonBlockwise()
-        Log.i(TAG, "Sending CoAP request method=${request.getMethod()} path options=${request.getOptions().size} forceNonBlockwise=$forceNonBlockwise")
+        // Always release the native listener exactly once: success, error, exception,
+        // timeout/cancellation. SingleCoapResponseListener also cleans up on terminal callbacks;
+        // CoapNativeListenerCleanup makes the double call idempotent.
+        withCoapListenerCleanup(listener::cleanupNativeListener) {
+            val forceNonBlockwise = request.getForceNonBlockwise()
+            Log.i(TAG, "Sending CoAP request method=${request.getMethod()} path options=${request.getOptions().size} forceNonBlockwise=$forceNonBlockwise")
 
-        val result = if (forceNonBlockwise) {
-            responseFor(thisPointerWrapper, request, listener)
-        } else {
-            responseForBlockwise(thisPointerWrapper, request, listener)
+            val result = if (forceNonBlockwise) {
+                responseFor(thisPointerWrapper, request, listener)
+            } else {
+                responseForBlockwise(thisPointerWrapper, request, listener)
+            }
+
+            if (result.resultCode < 0) {
+                throw RuntimeException("responseFor failed: ${result.resultCode}")
+            }
+
+            Log.i(TAG, "responseFor queued, nativeListenerRef=${result.nativeResponseListenerReference}")
+            deferred.await()
         }
-
-        if (result.resultCode < 0) {
-            listener.cleanupNativeListener()
-            throw RuntimeException("responseFor failed: ${result.resultCode}")
-        }
-
-        Log.i(TAG, "responseFor queued, nativeListenerRef=${result.nativeResponseListenerReference}")
-        deferred.await()
     }
 
     fun close() {

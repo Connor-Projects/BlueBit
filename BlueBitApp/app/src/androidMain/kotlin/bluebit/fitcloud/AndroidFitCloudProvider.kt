@@ -13,7 +13,9 @@ import bluebit.core.devices.DeviceProfile
 import bluebit.core.devices.PairingMethod
 import bluebit.core.pairing.PairedDeviceRecord
 import bluebit.core.provider.DeviceCapabilities
+import bluebit.core.provider.DisconnectClassification
 import bluebit.core.provider.ProviderDiagnostic
+import bluebit.core.provider.ProviderError
 import bluebit.core.provider.ProviderScanFilter
 import bluebit.core.provider.WearableProvider
 import bluebit.core.bluetooth.BleLogTag
@@ -22,17 +24,21 @@ import bluebit.fitcloud.diagnostics.GattDiscoveryDiagnostic
 import com.topstep.fitcloud.sdk.v2.FcSDK
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class AndroidFitCloudProvider(
     private val context: Context,
@@ -49,23 +55,27 @@ class AndroidFitCloudProvider(
 
     private var lastConnectedAddress: String? = null
     private var lastConnectedName: String? = null
+    private var postBindLoginJob: Job? = null
 
-    private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
-    override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+    private val eventReducer = FitCloudEventReducer()
+
+    override val connectionState: StateFlow<ConnectionState> =
+        eventReducer.connectionState.asStateFlow()
+
+    /** Most recent SDK disconnect reason (FitCloud-specific detail). */
+    val lastDisconnectReason: StateFlow<FitCloudDisconnectReason?> =
+        eventReducer.lastDisconnectReason.asStateFlow()
+
+    override val disconnectClassification: StateFlow<DisconnectClassification?> =
+        eventReducer.disconnectClassification.asStateFlow()
+
+    override val errorEvents: Flow<ProviderError> = eventReducer.errors.asSharedFlow()
 
     init {
-        // Observe SDK connection state and map to our ConnectionState
-        connector.states
-            .onEach { fcState ->
-                bleLogWatchdog.info(BleLogTag.PROVIDER_CONNECTOR, "FitCloud connector state: $fcState")
-                _connectionState.value = when (fcState) {
-                    FitCloudConnectorState.DISCONNECTED -> ConnectionState.Disconnected
-                    FitCloudConnectorState.PRE_CONNECTING,
-                    FitCloudConnectorState.CONNECTING -> ConnectionState.Connecting
-                    FitCloudConnectorState.PRE_CONNECTED -> ConnectionState.DiscoveringServices
-                    FitCloudConnectorState.CONNECTED -> ConnectionState.Connected
-                }
-            }
+        // Single ordered event stream: state, disconnect reasons (sampled at
+        // the SDK boundary) and connector errors are reduced atomically.
+        connector.events
+            .onEach(eventReducer::onEvent)
             .launchIn(scope)
         // Let the SDK retry unexpected drops with its own bounded backoff
         runCatching { connector.setAutoReconnectMode(FitCloudAutoReconnectMode.BALANCED) }
@@ -103,7 +113,41 @@ class AndroidFitCloudProvider(
     override suspend fun connect(device: BleDevice, connection: BleConnection): Result<Unit> {
         bleLogWatchdog.info(BleLogTag.PROVIDER_CONNECTOR, "FitCloud connect() called: addr=${device.address}, bindOrLogin=true")
         return try {
-            // Use BIND mode for first connection; device data may be cleared if previously bound to another app
+            // Use BIND mode for first connection; device data may be cleared if previously bound to another app.
+            // The post-bind LOGIN waiter is launched BEFORE connect(): the SDK state
+            // observable is a PublishSubject (no replay), so subscribing first
+            // guarantees no CONNECTED emission can be missed.
+            postBindLoginJob?.cancel()
+            postBindLoginJob = scope.launch {
+                val settled = withTimeoutOrNull(POST_BIND_LOGIN_TIMEOUT_MS) {
+                    connector.states.first {
+                        it == FitCloudConnectorState.CONNECTED ||
+                            it == FitCloudConnectorState.DISCONNECTED
+                    }
+                }
+                if (settled == FitCloudConnectorState.CONNECTED) {
+                    bleLogWatchdog.info(
+                        BleLogTag.PROVIDER_CONNECTOR,
+                        "FitCloud post-bind LOGIN connect: addr=${device.address}, bindOrLogin=false"
+                    )
+                    runCatching {
+                        connector.connect(
+                            address = device.address,
+                            userId = USER_ID,
+                            bindOrLogin = false,
+                            sex = true,
+                            age = 30,
+                            height = 175f,
+                            weight = 70f,
+                        )
+                    }.onFailure {
+                        bleLogWatchdog.error(
+                            BleLogTag.PROVIDER_CONNECTOR,
+                            "FitCloud post-bind LOGIN connect failed: ${it.message}"
+                        )
+                    }
+                }
+            }
             connector.connect(
                 address = device.address,
                 userId = USER_ID,
@@ -117,6 +161,8 @@ class AndroidFitCloudProvider(
             lastConnectedName = device.name
             Result.success(Unit)
         } catch (e: Exception) {
+            postBindLoginJob?.cancel()
+            postBindLoginJob = null
             bleLogWatchdog.error(BleLogTag.PROVIDER_CONNECTOR, "FitCloud connect() failed: ${e.message}")
             Result.failure(e)
         }
@@ -125,6 +171,10 @@ class AndroidFitCloudProvider(
     override suspend fun reconnect(device: BleDevice): Result<Unit> {
         bleLogWatchdog.info(BleLogTag.PROVIDER_CONNECTOR, "FitCloud reconnect() called: addr=${device.address}, bindOrLogin=false")
         return try {
+            // A pending post-bind LOGIN waiter must not outlive a coordinator
+            // reconnect — it could fire a duplicate LOGIN connect.
+            postBindLoginJob?.cancel()
+            postBindLoginJob = null
             // Non-destructive login path for an already-bound device: never re-binds,
             // never clears watch data. Same userId as the original binding.
             connector.connect(
@@ -249,6 +299,34 @@ class AndroidFitCloudProvider(
     }
 
     /**
+     * Diagnostic-only DFU push of test boot/shutdown logos via [FitCloudDialInspector.pushTestLogo].
+     * Modifies the device's boot/shutdown screens; result is read back from dfuReport.
+     */
+    suspend fun testPushTestLogo(): Result<String> {
+        dialInspector.pushTestLogo()
+        val report = dialInspector.dfuReport.value
+        return if (report != null && !report.startsWith("Logo DFU push failed")) {
+            Result.success(report)
+        } else {
+            Result.failure(IllegalStateException(report ?: "no report"))
+        }
+    }
+
+    /**
+     * Diagnostic-only custom watch-face push via [FitCloudDialInspector.pushCustomDial]
+     * (SDK DialWriter pipeline). Modifies the device's watch face.
+     */
+    suspend fun testPushCustomDial(): Result<String> {
+        dialInspector.pushCustomDial()
+        val report = dialInspector.dfuReport.value
+        return if (report != null && !report.startsWith("Custom dial DFU push failed")) {
+            Result.success(report)
+        } else {
+            Result.failure(IllegalStateException(report ?: "no report"))
+        }
+    }
+
+    /**
      * Emits a [PairedDeviceRecord] each time the connector reaches CONNECTED.
      * Identity comes from the SDK: connected BluetoothDevice address/name and the
      * FitCloud project string from FcDeviceInfo.
@@ -271,6 +349,8 @@ class AndroidFitCloudProvider(
 
     override suspend fun disconnect(connection: BleConnection) {
         bleLogWatchdog.info(BleLogTag.PROVIDER_CONNECTOR, "FitCloud disconnect() called")
+        postBindLoginJob?.cancel()
+        postBindLoginJob = null
         connector.close()
         lastConnectedAddress = null
         lastConnectedName = null
@@ -321,6 +401,24 @@ class AndroidFitCloudProvider(
                     action = { dialInspector.queryDialInfo() },
                     result = dialInspector.dialReport,
                 ),
+                ProviderDiagnostic(
+                    id = "push_test_dial",
+                    label = "Push Test Watch Face (DFU, modifies device)",
+                    action = { dialInspector.pushTestDial() },
+                    result = dialInspector.dfuReport,
+                ),
+                ProviderDiagnostic(
+                    id = "push_test_logo",
+                    label = "Push Test Boot/Shutdown Logo (DFU, modifies device)",
+                    action = { dialInspector.pushTestLogo() },
+                    result = dialInspector.dfuReport,
+                ),
+                ProviderDiagnostic(
+                    id = "push_custom_dial",
+                    label = "Push Custom Watch Face (SDK DialWriter, modifies device)",
+                    action = { dialInspector.pushCustomDial() },
+                    result = dialInspector.dfuReport,
+                ),
             ),
         )
     }
@@ -336,5 +434,8 @@ class AndroidFitCloudProvider(
     private companion object {
         /** Same userId must be used for bind and later login reconnects. */
         const val USER_ID = "bluebit_user"
+
+        /** Watch-side BIND prompts can take ~10s to resolve; allow headroom. */
+        const val POST_BIND_LOGIN_TIMEOUT_MS = 30_000L
     }
 }

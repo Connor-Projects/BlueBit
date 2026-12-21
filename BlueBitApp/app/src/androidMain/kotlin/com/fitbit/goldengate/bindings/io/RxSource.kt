@@ -5,7 +5,7 @@ import com.fitbit.goldengate.bindings.GoldenGate
 import com.fitbit.goldengate.bindings.NativeReference
 import com.fitbit.goldengate.bindings.NativeReferenceCreationResult
 
-class RxSource : NativeReference {
+class RxSource(private val logFrames: Boolean = true) : NativeReference {
 
     companion object {
         private const val TAG = "BlueBitGG_RxSource"
@@ -30,7 +30,9 @@ class RxSource : NativeReference {
     override fun getThisPointer(): Long = _thisPointer
 
     fun receiveData(data: ByteArray): Int {
-        Log.i(TAG, "RX to native: ${data.size} bytes: ${data.joinToString("") { "%02X".format(it) }}")
+        if (logFrames) {
+            Log.i(TAG, "RX to native: ${data.size} bytes: ${data.joinToString("") { "%02X".format(it) }}")
+        }
         return receiveData(data, _thisPointer)
     }
 

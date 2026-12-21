@@ -5,7 +5,7 @@ import com.fitbit.goldengate.bindings.GoldenGate
 import com.fitbit.goldengate.bindings.NativeReference
 import com.fitbit.goldengate.bindings.NativeReferenceCreationResult
 
-class TxSink : NativeReference {
+class TxSink(private val logFrames: Boolean = true) : NativeReference {
 
     companion object {
         private const val TAG = "BlueBitGG_TxSink"
@@ -48,8 +48,10 @@ class TxSink : NativeReference {
 
     @Suppress("unused")
     fun putData(data: ByteArray): Int {
-        val hex = data.joinToString("") { "%02X".format(it) }
-        Log.i(TAG, "Native TX: ${data.size} bytes: $hex")
+        if (logFrames) {
+            val hex = data.joinToString("") { "%02X".format(it) }
+            Log.i(TAG, "Native TX: ${data.size} bytes: $hex")
+        }
         val status = txStatusListener?.let { it(data) } ?: run {
             txListener?.invoke(data)
             0

@@ -61,11 +61,14 @@ import bluebit.fitbit.diagnostics.DtlsBootstrapProbe
 import bluebit.fitbit.diagnostics.CoapReadOnlyProbe
 import bluebit.core.diagnostics.CoapReadOnlyResult
 import bluebit.fitbit.Inspire3PairingHandler
+import bluebit.fitbit.session.AndroidInspire3CoapSessionHost
+import bluebit.fitbit.session.Inspire3CoapSessionManager
 import bluebit.fitbit.diagnostics.ServerPairingExperiment
 import bluebit.core.ui.components.PairingDialog
 import bluebit.core.ui.theme.BlueBitTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class MainActivity : ComponentActivity() {
 
@@ -101,6 +104,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var goldenGateDiagnostic: FitbitGoldenGateDiagnostic
     private lateinit var gattlinkStartupDiagnostic: GattlinkStartupDiagnostic
     private lateinit var pairingHandler: Inspire3PairingHandler
+    private lateinit var inspire3SessionManager: Inspire3CoapSessionManager
     private lateinit var serverPairingExperiment: ServerPairingExperiment
     private lateinit var dtlsBootstrapProbe: DtlsBootstrapProbe
     private lateinit var coapReadOnlyProbe: CoapReadOnlyProbe
@@ -210,6 +214,22 @@ class MainActivity : ComponentActivity() {
         goldenGateDiagnostic = FitbitGoldenGateDiagnostic(this)
         gattlinkStartupDiagnostic = GattlinkStartupDiagnostic(this)
         pairingHandler = Inspire3PairingHandler(this)
+        inspire3SessionManager = Inspire3CoapSessionManager(
+            hostFactory = { address ->
+                val adapter = bluetoothAdapter
+                    ?: throw IllegalStateException("BluetoothAdapter null")
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    throw SecurityException("BLUETOOTH_CONNECT not granted")
+                }
+                val device = adapter.getRemoteDevice(address)
+                AndroidInspire3CoapSessionHost(
+                    device = device,
+                    pairingHandler = pairingHandler,
+                )
+            },
+        )
         serverPairingExperiment = ServerPairingExperiment(this)
         dtlsBootstrapProbe = DtlsBootstrapProbe(this)
         coapReadOnlyProbe = CoapReadOnlyProbe(this)
@@ -400,30 +420,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             },
-            inspire3PairingHandler = { bleDevice ->
-                val adapter = bluetoothAdapter
-                    ?: return@FitbitProvider Result.failure(IllegalStateException("BluetoothAdapter null"))
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-                    != PackageManager.PERMISSION_GRANTED
-                ) {
-                    return@FitbitProvider Result.failure(SecurityException("BLUETOOTH_CONNECT not granted"))
-                }
-                bleLogWatchdog.info(BleLogTag.CONNECTION, "INSPIRE3_PAIRING_START: address=${bleDevice.address}")
-                try {
-                    val device = adapter.getRemoteDevice(bleDevice.address)
-                    val result = pairingHandler.pairDevice(device, extraCaptureMs = 0L)
-                    if (result) {
-                        bleLogWatchdog.info(BleLogTag.CONNECTION, "INSPIRE3_PAIRING_SUCCESS: address=${bleDevice.address}")
-                        Result.success(Unit)
-                    } else {
-                        bleLogWatchdog.error(BleLogTag.CONNECTION, "INSPIRE3_PAIRING_FAILED: address=${bleDevice.address}")
-                        Result.failure(IllegalStateException("Inspire 3 pairing sequence returned false"))
-                    }
-                } catch (e: Exception) {
-                    bleLogWatchdog.error(BleLogTag.CONNECTION, "INSPIRE3_PAIRING_EXCEPTION: address=${bleDevice.address}, error=${e.message}")
-                    Result.failure(e)
-                }
-            },
+            inspire3SessionOwner = inspire3SessionManager,
         )
         fitcloudProvider = AndroidFitCloudProvider(this, fcSDK)
 
@@ -494,6 +491,28 @@ class MainActivity : ComponentActivity() {
                         DiagnosticLog.info("FitCloud Query Dial Info", result.getOrElse { "" }, address)
                     } else {
                         DiagnosticLog.error("FitCloud Query Dial Info", result.exceptionOrNull()?.message ?: "unknown error", address)
+                    }
+                }
+            },
+            DiagnosticAction("fc_push_logo", "Push Test Boot/Shutdown Logo (DFU)", "FitCloud SDK diagnostics", true) {
+                lifecycleScope.launch {
+                    val address = "90:EB:99:D6:5F:99"
+                    val result = fitcloudProvider.testPushTestLogo()
+                    if (result.isSuccess) {
+                        DiagnosticLog.info("FitCloud Push Logo", result.getOrElse { "" }, address)
+                    } else {
+                        DiagnosticLog.error("FitCloud Push Logo", result.exceptionOrNull()?.message ?: "unknown error", address)
+                    }
+                }
+            },
+            DiagnosticAction("fc_push_custom_dial", "Push Custom Watch Face (SDK DialWriter)", "FitCloud SDK diagnostics", true) {
+                lifecycleScope.launch {
+                    val address = "90:EB:99:D6:5F:99"
+                    val result = fitcloudProvider.testPushCustomDial()
+                    if (result.isSuccess) {
+                        DiagnosticLog.info("FitCloud Push Custom Dial", result.getOrElse { "" }, address)
+                    } else {
+                        DiagnosticLog.error("FitCloud Push Custom Dial", result.exceptionOrNull()?.message ?: "unknown error", address)
                     }
                 }
             },
@@ -1067,6 +1086,9 @@ class MainActivity : ComponentActivity() {
         gattlinkDiagnostic.disconnect()
         goldenGateDiagnostic.disconnect()
         gattlinkStartupDiagnostic.disconnect()
+        if (::inspire3SessionManager.isInitialized) {
+            runBlocking { inspire3SessionManager.disconnectAll() }
+        }
         pairingHandler.disconnect()
         serverPairingExperiment.cancel()
         coapReadOnlyProbe.disconnect()

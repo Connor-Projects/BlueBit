@@ -16,6 +16,7 @@ import com.fitbit.goldengate.bindings.coap.CoapEndpoint
 import com.fitbit.goldengate.bindings.node.BluetoothAddressNodeKey
 import com.fitbit.goldengate.bindings.stack.DtlsSocketNetifGattlinkStackConfig
 import com.fitbit.goldengate.bindings.stack.Stack
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
@@ -58,6 +59,19 @@ class DtlsBootstrapProbe(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun runProbe(device: BluetoothDevice): ProbeResult {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            val owner = Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"
+            Log.w(TAG, "PROBE_BLOCKED: Inspire 3 peripheral owned by $owner")
+            return ProbeResult(
+                stage = ProbeStage.FAILED,
+                success = false,
+                error = "Blocked: Inspire 3 peripheral owned by $owner",
+                dtlsState = null,
+                dtlsCode = null,
+                txCount = 0,
+                rxCount = 0,
+            )
+        }
         Log.i(TAG, "========================================")
         Log.i(TAG, "PROBE_START: name=${device.name} address=${device.address}")
 

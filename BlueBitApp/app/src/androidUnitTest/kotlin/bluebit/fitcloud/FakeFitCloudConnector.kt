@@ -40,9 +40,26 @@ class FakeFitCloudConnector : FitCloudConnector {
     val statesFlow: SharedFlow<FitCloudConnectorState> = _states.asSharedFlow()
     override val states: SharedFlow<FitCloudConnectorState> = statesFlow
 
-    /** Test helper: emit a connector state. */
+    private val _events = MutableSharedFlow<FitCloudConnectorEvent>(extraBufferCapacity = 64)
+    override val events: SharedFlow<FitCloudConnectorEvent> = _events.asSharedFlow()
+
+    /** Test helper: emit a connector state on both [states] and [events].
+     *  Mirrors the real adapter: DISCONNECTED becomes
+     *  [FitCloudConnectorEvent.Disconnected] with [FitCloudDisconnectReason.Unknown]. */
     suspend fun emitState(state: FitCloudConnectorState) {
         _states.emit(state)
+        _events.emit(
+            if (state == FitCloudConnectorState.DISCONNECTED) {
+                FitCloudConnectorEvent.Disconnected(FitCloudDisconnectReason.Unknown)
+            } else {
+                FitCloudConnectorEvent.StateChanged(state)
+            },
+        )
+    }
+
+    /** Test helper: emit an arbitrary ordered connector event. */
+    suspend fun emitEvent(event: FitCloudConnectorEvent) {
+        _events.emit(event)
     }
 
     override val connectedDevice: FitCloudConnectedDevice?

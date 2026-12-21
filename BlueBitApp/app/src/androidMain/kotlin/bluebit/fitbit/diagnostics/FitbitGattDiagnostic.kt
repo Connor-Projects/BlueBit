@@ -17,6 +17,7 @@ import bluebit.fitbit.protocol.GattDiscoveryAnalyzer
 import bluebit.fitbit.protocol.GattDiscoveryReport
 import bluebit.fitbit.protocol.GattServiceInfo
 import bluebit.fitbit.protocol.Inspire3GattNotes
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,6 +52,10 @@ class FitbitGattDiagnostic(private val context: Context) {
      * Returns true if service discovery succeeded.
      */
     suspend fun connectAndDiscover(device: BluetoothDevice): Boolean {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            Log.w(TAG, "DIAGNOSTIC_BLOCKED: Inspire 3 peripheral owned by ${Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"}")
+            return false
+        }
         deviceAddress = device.address
         val bondState = formatBondState(device.bondState)
 

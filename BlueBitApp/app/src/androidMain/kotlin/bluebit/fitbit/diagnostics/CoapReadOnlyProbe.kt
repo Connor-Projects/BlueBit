@@ -24,6 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.UUID
 import bluebit.core.diagnostics.CoapReadOnlyResult
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 
 /**
  * Manually triggered CoAP read-only diagnostic.
@@ -70,6 +71,19 @@ class CoapReadOnlyProbe(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     suspend fun runProbe(device: BluetoothDevice, path: String = ".well-known/core"): CoapReadOnlyResult {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            val owner = Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"
+            Log.w(TAG, "PROBE_BLOCKED: Inspire 3 peripheral owned by $owner")
+            return CoapReadOnlyResult(
+                success = false,
+                dtlsEstablished = false,
+                coapSuccess = false,
+                responseCode = null,
+                responseLength = 0,
+                resourceSummary = "",
+                error = "Blocked: Inspire 3 peripheral owned by $owner",
+            )
+        }
         Log.i(TAG, "========================================")
         Log.i(TAG, "PROBE_START: name=${device.name} address=${device.address}")
 

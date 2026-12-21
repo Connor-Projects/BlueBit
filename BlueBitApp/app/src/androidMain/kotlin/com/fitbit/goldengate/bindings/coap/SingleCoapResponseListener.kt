@@ -1,6 +1,7 @@
 package com.fitbit.goldengate.bindings.coap
 
 import android.util.Log
+import bluebit.fitbit.protocol.CoapNativeListenerCleanup
 import com.fitbit.goldengate.bindings.coap.data.IncomingBody
 import com.fitbit.goldengate.bindings.coap.data.IncomingResponse
 import com.fitbit.goldengate.bindings.coap.data.Option
@@ -17,16 +18,16 @@ class SingleCoapResponseListener(
         private const val TAG = "BlueBitGG_CoapListener"
     }
 
-    private var nativeRef: Long = 0
     private val completed = AtomicBoolean(false)
+    private val cleanup = CoapNativeListenerCleanup { reference ->
+        Log.i(TAG, "Cancelling native listener ref=$reference")
+        cancelResponse(reference)
+    }
 
     private external fun cancelResponse(nativeResponseListenerReference: Long): Int
 
     override fun cleanupNativeListener() {
-        if (nativeRef != 0L && !completed.get()) {
-            Log.i(TAG, "Cancelling native listener ref=$nativeRef")
-            cancelResponse(nativeRef)
-        }
+        cleanup.cleanupOnce()
     }
 
     override fun isComplete(): Boolean = completed.get()
@@ -64,6 +65,6 @@ class SingleCoapResponseListener(
 
     override fun setNativeListenerReference(j: Long) {
         Log.i(TAG, "setNativeListenerReference ref=$j")
-        nativeRef = j
+        cleanup.setNativeReference(j)
     }
 }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.util.Log
 import java.nio.ByteBuffer
 import java.util.UUID
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 
 /**
  * Diagnostic experiment for Fitbit Inspire 3 GattCache protocol.
@@ -34,6 +35,10 @@ class FitbitGattCacheDiagnostic(private val context: Context) {
     private var gattCacheService: android.bluetooth.BluetoothGattService? = null
 
     fun startExperiment(device: BluetoothDevice) {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            Log.w(TAG, "DIAGNOSTIC_BLOCKED: Inspire 3 peripheral owned by ${Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"}")
+            return
+        }
         Log.i(TAG, "========== GATTCACHE EXPERIMENT ==========")
         Log.i(TAG, "GATTCACHE_EXPERIMENT_START")
         Log.i(TAG, "DEVICE_NAME=${device.name ?: "null"}")

@@ -14,6 +14,7 @@ import bluebit.core.provider.DeviceCapabilities
 import bluebit.core.provider.ProviderDiagnostic
 import bluebit.core.provider.ProviderScanFilter
 import bluebit.core.provider.WearableProvider
+import bluebit.fitbit.session.Inspire3ConnectionSessionOwner
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +27,7 @@ class FitbitProvider(
     private val connectionFactory: (BleDevice) -> BleConnection,
     private val diagnosticsFactory: () -> List<ProviderDiagnostic> = { emptyList() },
     private val inspire3PairingHandler: (suspend (BleDevice) -> Result<Unit>)? = null,
+    private val inspire3SessionOwner: Inspire3ConnectionSessionOwner? = null,
 ) : WearableProvider {
 
     override val name: String = "Fitbit"
@@ -33,6 +35,10 @@ class FitbitProvider(
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     override val connectionState: StateFlow<ConnectionState> = _connectionState
+
+    /** Address of the currently connected Inspire 3 session, if any. */
+    @Volatile
+    private var activeInspire3Address: String? = null
 
     private val matcher = BlueBitDeviceMatcher(profileRepository)
 
@@ -81,8 +87,14 @@ class FitbitProvider(
 
     override suspend fun connect(device: BleDevice, connection: BleConnection): Result<Unit> {
         _connectionState.value = ConnectionState.Connecting
+        var connectedViaSession = false
         return try {
-            if (device.isInspire3() && inspire3PairingHandler != null) {
+            if (device.isInspire3() && inspire3SessionOwner != null) {
+                bleLogWatchdog.info(BleLogTag.CONNECTION, "INSPIRE3_SESSION_OWNER: address=${device.address}, acquiring single session")
+                inspire3SessionOwner.connect(device.address).getOrThrow()
+                activeInspire3Address = device.address
+                connectedViaSession = true
+            } else if (device.isInspire3() && inspire3PairingHandler != null) {
                 bleLogWatchdog.info(BleLogTag.CONNECTION, "INSPIRE3_PAIRING_HANDLER: address=${device.address}, using cache-validation sequence")
                 val handlerResult = inspire3PairingHandler.invoke(device)
                 handlerResult.getOrThrow()
@@ -102,6 +114,10 @@ class FitbitProvider(
             )
             Result.success(Unit)
         } catch (e: Exception) {
+            if (connectedViaSession) {
+                runCatching { inspire3SessionOwner?.disconnect(device.address) }
+                activeInspire3Address = null
+            }
             bleLogWatchdog.error(BleLogTag.CONNECTION, "CONNECT_FAILED: address=${device.address}, error=${e.message}")
             _connectionState.value = ConnectionState.Disconnected
             Result.failure(e)
@@ -109,6 +125,18 @@ class FitbitProvider(
     }
 
     override suspend fun disconnect(connection: BleConnection) {
+        val inspire3Address = activeInspire3Address
+        activeInspire3Address = null
+        if (inspire3Address != null && inspire3SessionOwner != null) {
+            try {
+                inspire3SessionOwner.disconnect(inspire3Address)
+            } catch (e: Exception) {
+                bleLogWatchdog.error(
+                    BleLogTag.CONNECTION,
+                    "INSPIRE3_SESSION_DISCONNECT_FAILED: address=$inspire3Address, error=${e.message}",
+                )
+            }
+        }
         connection.disconnect()
         _connectionState.value = ConnectionState.Disconnected
     }

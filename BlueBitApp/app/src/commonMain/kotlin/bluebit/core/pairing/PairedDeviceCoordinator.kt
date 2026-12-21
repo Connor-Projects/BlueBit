@@ -2,6 +2,7 @@ package bluebit.core.pairing
 
 import bluebit.core.bluetooth.BleDevice
 import bluebit.core.connection.ConnectionState
+import bluebit.core.provider.DisconnectClassification
 import bluebit.core.provider.ProviderRegistry
 import bluebit.core.provider.WearableProvider
 import kotlinx.coroutines.CoroutineScope
@@ -116,6 +117,17 @@ class PairedDeviceCoordinator(
     }
 
     private suspend fun onUnexpectedDisconnect(provider: WearableProvider) {
+        // Honour the provider's disconnect classification when available:
+        // auth rejections, disabled Bluetooth and terminal conditions must
+        // never enter the LOGIN retry loop (and never trigger BIND).
+        // null/RETRYABLE preserves the historical retry behaviour.
+        when (provider.disconnectClassification?.value) {
+            DisconnectClassification.AUTHENTICATION_REJECTED,
+            DisconnectClassification.BLUETOOTH_DISABLED,
+            DisconnectClassification.TERMINAL,
+            -> return
+            else -> Unit
+        }
         val prefix = "${provider.id}|"
         for ((key, record) in managed) {
             if (!key.startsWith(prefix)) continue

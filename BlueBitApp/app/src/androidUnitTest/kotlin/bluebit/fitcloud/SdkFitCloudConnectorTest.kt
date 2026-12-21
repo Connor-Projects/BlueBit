@@ -2,13 +2,16 @@ package bluebit.fitcloud
 
 import com.topstep.fitcloud.sdk.v2.FcConnector
 import com.topstep.wearkit.base.connector.AutoReconnectMode
+import com.topstep.wearkit.base.connector.ConnectorError
 import com.topstep.wearkit.base.connector.ConnectorState
+import com.topstep.wearkit.base.connector.DisconnectedReason
 import io.reactivex.rxjava3.core.Observable
 import java.lang.reflect.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.filter
@@ -29,6 +32,8 @@ class SdkFitCloudConnectorTest {
         var closeCalls = 0
         var autoReconnect: AutoReconnectMode? = null
         var statesObservable: Observable<ConnectorState>? = null
+        var errorObservable: Observable<ConnectorError>? = null
+        var disconnectedReason: DisconnectedReason = DisconnectedReason.ERROR_UNKNOWN
         var device: Any? = null
         var configFeatureError: Throwable? = null
         var settingsFeatureError: Throwable? = null
@@ -54,6 +59,9 @@ class SdkFitCloudConnectorTest {
                 }
                 "observerConnectorState" -> log.statesObservable
                     ?: Observable.empty<ConnectorState>().also { log.statesObservable = it }
+                "observerConnectorError" -> log.errorObservable
+                    ?: Observable.empty<ConnectorError>().also { log.errorObservable = it }
+                "getDisconnectedReason" -> log.disconnectedReason
                 "getDevice" -> log.device
                 "configFeature" -> log.configFeatureError?.let { throw it }
                     ?: error("configFeature not stubbed in this test")
@@ -172,6 +180,119 @@ class SdkFitCloudConnectorTest {
         assertFailsWith<IllegalStateException> {
             SdkFitCloudConnector(fakeSdkConnector(log)).uiInfo()
         }
+    }
+
+    @Test
+    fun `events fuses DISCONNECTED with synchronously sampled reason`() = runTest {
+        val log = CallLog()
+        log.statesObservable = Observable.just(
+            ConnectorState.PRE_CONNECTING,
+            ConnectorState.CONNECTING,
+            ConnectorState.DISCONNECTED,
+        )
+        log.disconnectedReason = DisconnectedReason.AUTH_LOGIN_FAILED
+        val connector = SdkFitCloudConnector(fakeSdkConnector(log))
+
+        val events = withTimeout(5_000) { connector.events.toList() }
+
+        assertEquals(
+            listOf(
+                FitCloudConnectorEvent.StateChanged(FitCloudConnectorState.PRE_CONNECTING),
+                FitCloudConnectorEvent.StateChanged(FitCloudConnectorState.CONNECTING),
+                FitCloudConnectorEvent.Disconnected(FitCloudDisconnectReason.LoginRejected),
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun `events never emits DISCONNECTED as StateChanged`() = runTest {
+        val log = CallLog()
+        log.statesObservable = Observable.just(ConnectorState.DISCONNECTED)
+        log.disconnectedReason = DisconnectedReason.BT_DISABLED
+        val connector = SdkFitCloudConnector(fakeSdkConnector(log))
+
+        val events = withTimeout(5_000) { connector.events.toList() }
+
+        assertEquals(1, events.size)
+        assertEquals(
+            FitCloudConnectorEvent.Disconnected(FitCloudDisconnectReason.BluetoothDisabled),
+            events.single(),
+        )
+    }
+
+    @Test
+    fun `events maps all nine sdk disconnect reasons`() = runTest {
+        val cases = mapOf(
+            DisconnectedReason.INIT_STATE to FitCloudDisconnectReason.Initializing,
+            DisconnectedReason.ACTIVE_CLOSE to FitCloudDisconnectReason.UserClosed,
+            DisconnectedReason.BT_DISABLED to FitCloudDisconnectReason.BluetoothDisabled,
+            DisconnectedReason.DISCONNECT_TEMPORARY to FitCloudDisconnectReason.TemporaryDisconnect,
+            DisconnectedReason.DISCONNECT_DFU to FitCloudDisconnectReason.OtaInProgress,
+            DisconnectedReason.AUTH_LOGIN_FAILED to FitCloudDisconnectReason.LoginRejected,
+            DisconnectedReason.AUTH_BIND_FAILED to FitCloudDisconnectReason.BindRejected,
+            DisconnectedReason.AUTO_RECONNECT_DISABLED to FitCloudDisconnectReason.AutoReconnectDisabled,
+            DisconnectedReason.ERROR_UNKNOWN to FitCloudDisconnectReason.Unknown,
+        )
+        for ((sdkReason, expected) in cases) {
+            val log = CallLog()
+            log.statesObservable = Observable.just(ConnectorState.DISCONNECTED)
+            log.disconnectedReason = sdkReason
+            val connector = SdkFitCloudConnector(fakeSdkConnector(log))
+
+            val events = withTimeout(5_000) { connector.events.toList() }
+
+            assertEquals(
+                listOf(FitCloudConnectorEvent.Disconnected(expected)),
+                events,
+                "reason $sdkReason",
+            )
+        }
+    }
+
+    @Test
+    fun `events maps ConnectorError fields including willRetry and detail`() = runTest {
+        val log = CallLog()
+        log.statesObservable = Observable.empty()
+        log.errorObservable = Observable.just(
+            ConnectorError(IllegalStateException("auth rejected"), 3, false, null),
+        )
+        val connector = SdkFitCloudConnector(fakeSdkConnector(log))
+
+        val events = withTimeout(5_000) { connector.events.toList() }
+
+        assertEquals(1, events.size)
+        val error = (events.single() as FitCloudConnectorEvent.ErrorOccurred).error
+        assertEquals(3, error.retryNumber)
+        assertEquals(false, error.willRetry)
+        assertEquals("auth rejected", error.detail)
+    }
+
+    @Test
+    fun `events delivers state and error events from merged sources`() = runTest {
+        val log = CallLog()
+        // Synchronous scalar sources drain in subscription order; this test
+        // verifies merge delivery, not cross-source timing. In production the
+        // SDK emits ConnectorError and DISCONNECTED on the same call stack,
+        // and merge preserves that arrival order.
+        log.statesObservable = Observable.just(
+            ConnectorState.CONNECTED,
+            ConnectorState.DISCONNECTED,
+        )
+        log.disconnectedReason = DisconnectedReason.AUTH_BIND_FAILED
+        log.errorObservable = Observable.just(
+            ConnectorError(RuntimeException("bind failed"), 1, false, null),
+        )
+        val connector = SdkFitCloudConnector(fakeSdkConnector(log))
+
+        val events = withTimeout(5_000) { connector.events.toList() }
+
+        assertEquals(FitCloudConnectorEvent.StateChanged(FitCloudConnectorState.CONNECTED), events[0])
+        assertEquals(
+            FitCloudConnectorEvent.Disconnected(FitCloudDisconnectReason.BindRejected),
+            events[1],
+        )
+        assertTrue(events[2] is FitCloudConnectorEvent.ErrorOccurred)
     }
 
     @Test

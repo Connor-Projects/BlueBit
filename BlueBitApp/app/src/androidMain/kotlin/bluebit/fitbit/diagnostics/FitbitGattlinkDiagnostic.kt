@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.util.UUID
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 
 /**
  * Diagnostic experiment for Fitbit Inspire 3 Gattlink transport layer.
@@ -50,6 +51,10 @@ class FitbitGattlinkDiagnostic(private val context: Context) {
     private var timeoutRunnable: Runnable? = null
 
     fun startExperiment(device: BluetoothDevice) {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            Log.w(TAG, "DIAGNOSTIC_BLOCKED: Inspire 3 peripheral owned by ${Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"}")
+            return
+        }
         notificationsReceived = 0
         totalRxBytes = 0
 

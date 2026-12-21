@@ -28,6 +28,7 @@ import com.fitbit.goldengate.bindings.coap.data.OutgoingRequestBuilder
 import com.fitbit.goldengate.bindings.coap.data.StringOptionValue
 import com.fitbit.goldengate.bindings.node.BluetoothAddressNodeKey
 import com.fitbit.goldengate.bindings.stack.DtlsSocketNetifGattlinkStackConfig
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 import com.fitbit.goldengate.bindings.stack.Stack
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -147,6 +148,10 @@ class FitbitGoldenGateDiagnostic(private val context: Context) {
     }
 
     private fun startExperimentInternal(device: BluetoothDevice, mode: ExperimentMode) {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            Log.w(TAG, "DIAGNOSTIC_BLOCKED: Inspire 3 peripheral owned by ${Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"}")
+            return
+        }
         if (isRunning) {
             Log.w(TAG, "Experiment already running, ignoring start request")
             return

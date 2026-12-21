@@ -11,6 +11,7 @@ import bluebit.core.pairing.PairedDeviceRecord
 import bluebit.core.pairing.PairedDeviceStore
 import bluebit.core.pairing.ReconnectPolicy
 import bluebit.core.provider.DeviceCapabilities
+import bluebit.core.provider.DisconnectClassification
 import bluebit.core.provider.ProviderDiagnostic
 import bluebit.core.provider.ProviderRegistry
 import bluebit.core.provider.ProviderScanFilter
@@ -44,6 +45,14 @@ class PairedDeviceCoordinatorTest {
 
         private val _pairedEvents = MutableSharedFlow<PairedDeviceRecord>(extraBufferCapacity = 1)
         override val pairedDeviceEvents: Flow<PairedDeviceRecord> = _pairedEvents.asSharedFlow()
+
+        private val _disconnectClassification = MutableStateFlow<DisconnectClassification?>(null)
+        override val disconnectClassification: StateFlow<DisconnectClassification?> =
+            _disconnectClassification.asStateFlow()
+
+        fun setDisconnectClassification(classification: DisconnectClassification?) {
+            _disconnectClassification.value = classification
+        }
 
         val reconnectCalls = mutableListOf<String>()
 
@@ -211,6 +220,102 @@ class PairedDeviceCoordinatorTest {
         fitcloud.setState(ConnectionState.Connected)
         runCurrent()
         fitcloud.setState(ConnectionState.Disconnected) // unexpected this time
+        runCurrent()
+
+        advanceTimeBy(1_001)
+        assertEquals(2, fitcloud.reconnectCalls.size)
+    }
+
+    @Test
+    fun `authentication-rejected disconnect suppresses retry loop`() = runTest {
+        val fitcloud = FakeProvider("fitcloud")
+        val (coordinator, store, _) = setup(fitcloud)
+        store.records += PairedDeviceRecord("fitcloud", "AA:BB:CC:DD:EE:FF", "P6_")
+        coordinator.restoreOnLaunch()
+
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setDisconnectClassification(DisconnectClassification.AUTHENTICATION_REJECTED)
+        fitcloud.setState(ConnectionState.Disconnected)
+        runCurrent()
+
+        advanceTimeBy(120_000)
+        assertEquals(1, fitcloud.reconnectCalls.size) // only the initial restore
+    }
+
+    @Test
+    fun `bluetooth-disabled disconnect suppresses retry loop`() = runTest {
+        val fitcloud = FakeProvider("fitcloud")
+        val (coordinator, store, _) = setup(fitcloud)
+        store.records += PairedDeviceRecord("fitcloud", "AA:BB:CC:DD:EE:FF", "P6_")
+        coordinator.restoreOnLaunch()
+
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setDisconnectClassification(DisconnectClassification.BLUETOOTH_DISABLED)
+        fitcloud.setState(ConnectionState.Disconnected)
+        runCurrent()
+
+        advanceTimeBy(120_000)
+        assertEquals(1, fitcloud.reconnectCalls.size)
+    }
+
+    @Test
+    fun `terminal disconnect suppresses retry loop`() = runTest {
+        val fitcloud = FakeProvider("fitcloud")
+        val (coordinator, store, _) = setup(fitcloud)
+        store.records += PairedDeviceRecord("fitcloud", "AA:BB:CC:DD:EE:FF", "P6_")
+        coordinator.restoreOnLaunch()
+
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setDisconnectClassification(DisconnectClassification.TERMINAL)
+        fitcloud.setState(ConnectionState.Disconnected)
+        runCurrent()
+
+        advanceTimeBy(120_000)
+        assertEquals(1, fitcloud.reconnectCalls.size)
+    }
+
+    @Test
+    fun `retryable classification still allows bounded retries`() = runTest {
+        val fitcloud = FakeProvider("fitcloud")
+        val (coordinator, store, _) = setup(fitcloud)
+        store.records += PairedDeviceRecord("fitcloud", "AA:BB:CC:DD:EE:FF", "P6_")
+        coordinator.restoreOnLaunch()
+
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setDisconnectClassification(DisconnectClassification.RETRYABLE)
+        fitcloud.setState(ConnectionState.Disconnected)
+        runCurrent()
+
+        advanceTimeBy(1_001)
+        assertEquals(2, fitcloud.reconnectCalls.size)
+    }
+
+    @Test
+    fun `stale auth classification cleared before new attempt allows retry`() = runTest {
+        val fitcloud = FakeProvider("fitcloud")
+        val (coordinator, store, _) = setup(fitcloud)
+        store.records += PairedDeviceRecord("fitcloud", "AA:BB:CC:DD:EE:FF", "P6_")
+        coordinator.restoreOnLaunch()
+
+        // Attempt N: auth rejected -> suppressed.
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setDisconnectClassification(DisconnectClassification.AUTHENTICATION_REJECTED)
+        fitcloud.setState(ConnectionState.Disconnected)
+        runCurrent()
+        advanceTimeBy(120_000)
+        assertEquals(1, fitcloud.reconnectCalls.size)
+
+        // Attempt N+1: provider cleared classification (PRE_CONNECTING) and
+        // the new drop is transport-classified -> retry allowed.
+        fitcloud.setDisconnectClassification(DisconnectClassification.RETRYABLE)
+        fitcloud.setState(ConnectionState.Connected)
+        runCurrent()
+        fitcloud.setState(ConnectionState.Disconnected)
         runCurrent()
 
         advanceTimeBy(1_001)

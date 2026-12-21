@@ -14,6 +14,7 @@ import bluebit.core.bluetooth.BleLogTag
 import bluebit.core.bluetooth.bleLogWatchdog
 import java.nio.ByteBuffer
 import java.util.UUID
+import bluebit.fitbit.session.Inspire3PeripheralOwnership
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,6 +57,10 @@ class GattlinkStartupDiagnostic(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun runDiagnostic(device: BluetoothDevice): Boolean {
+        if (Inspire3PeripheralOwnership.global.isOwnedByOther(null)) {
+            Log.w(TAG, "DIAGNOSTIC_BLOCKED: Inspire 3 peripheral owned by ${Inspire3PeripheralOwnership.global.ownerLabel() ?: "another owner"}")
+            return false
+        }
         bleLogWatchdog.info(BleLogTag.CONNECTION, "GattlinkStartup: START device=${device.address}")
         Log.i(TAG, "========================================")
         Log.i(TAG, "DIAGNOSTIC_START: ${device.name} ${device.address}")

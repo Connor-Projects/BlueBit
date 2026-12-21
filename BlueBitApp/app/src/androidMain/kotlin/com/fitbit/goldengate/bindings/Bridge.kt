@@ -11,28 +11,35 @@ class Bridge(
     // onTxData and its result is returned to the native stack through TxSink.putData,
     // so write failures propagate instead of unconditional GG_SUCCESS. Probes keep
     // the two-argument form and are unaffected.
-    private val onTxDataStatus: ((ByteArray) -> Int)? = null
+    private val onTxDataStatus: ((ByteArray) -> Int)? = null,
+    // Production sessions disable raw frame logging so transport bytes are not retained
+    // in logcat. Diagnostics keep the existing default logging.
+    private val logFrames: Boolean = true,
 ) {
 
     companion object {
         private const val TAG = "BlueBitGG_Bridge"
     }
 
-    val txSink = TxSink()
-    val rxSource = RxSource()
+    val txSink = TxSink(logFrames)
+    val rxSource = RxSource(logFrames)
     private var isReady = false
 
     init {
         if (onTxDataStatus != null) {
             txSink.setTxStatusListener { data ->
-                val hex = data.joinToString("") { "%02X".format(it) }
-                Log.i(TAG, "TX → BLE: ${data.size} bytes: $hex")
+                if (logFrames) {
+                    val hex = data.joinToString("") { "%02X".format(it) }
+                    Log.i(TAG, "TX → BLE: ${data.size} bytes: $hex")
+                }
                 onTxDataStatus(data)
             }
         } else {
             txSink.setTxListener { data ->
-                val hex = data.joinToString("") { "%02X".format(it) }
-                Log.i(TAG, "TX → BLE: ${data.size} bytes: $hex")
+                if (logFrames) {
+                    val hex = data.joinToString("") { "%02X".format(it) }
+                    Log.i(TAG, "TX → BLE: ${data.size} bytes: $hex")
+                }
                 onTxData(data)
             }
         }
@@ -48,8 +55,10 @@ class Bridge(
             Log.w(TAG, "Bridge not ready, dropping ${data.size} bytes")
             return
         }
-        val hex = data.joinToString("") { "%02X".format(it) }
-        Log.i(TAG, "BLE → RX: ${data.size} bytes: $hex")
+        if (logFrames) {
+            val hex = data.joinToString("") { "%02X".format(it) }
+            Log.i(TAG, "BLE → RX: ${data.size} bytes: $hex")
+        }
         onRxData(data)
         val result = rxSource.receiveData(data)
         Log.i(TAG, "rxSource.receiveData() returned $result")

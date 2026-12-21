@@ -2,7 +2,10 @@ package bluebit.fitcloud
 
 import com.topstep.fitcloud.sdk.v2.FcConnector
 import com.topstep.wearkit.base.connector.AutoReconnectMode
+import com.topstep.wearkit.base.connector.ConnectorError
 import com.topstep.wearkit.base.connector.ConnectorState
+import com.topstep.wearkit.base.connector.DisconnectedReason
+import io.reactivex.rxjava3.core.Observable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.rx3.asFlow
@@ -22,6 +25,29 @@ class SdkFitCloudConnector(
         sdkConnector.observerConnectorState()
             .asFlow()
             .map { it.toFitCloudConnectorState() }
+
+    /**
+     * Ordered event stream. All mapping happens in RxJava operators BEFORE
+     * [asFlow]: the disconnect reason is sampled synchronously inside
+     * `Observer.onNext` on the SDK emitter thread, while the volatile
+     * disconnect cause still holds the value for this emission. `DISCONNECTED`
+     * never appears as [FitCloudConnectorEvent.StateChanged] — it is fused
+     * with its reason into [FitCloudConnectorEvent.Disconnected].
+     */
+    override val events: Flow<FitCloudConnectorEvent> = Observable.merge(
+        sdkConnector.observerConnectorState().map { state ->
+            if (state == ConnectorState.DISCONNECTED) {
+                FitCloudConnectorEvent.Disconnected(
+                    reason = sdkConnector.getDisconnectedReason().toFitCloudDisconnectReason(),
+                )
+            } else {
+                FitCloudConnectorEvent.StateChanged(state.toFitCloudConnectorState())
+            }
+        },
+        sdkConnector.observerConnectorError().map { error: ConnectorError ->
+            FitCloudConnectorEvent.ErrorOccurred(error.toFitCloudConnectorError())
+        },
+    ).asFlow()
 
     override val connectedDevice: FitCloudConnectedDevice?
         get() = runCatching {
@@ -100,6 +126,26 @@ private fun ConnectorState.toFitCloudConnectorState(): FitCloudConnectorState = 
     ConnectorState.CONNECTING -> FitCloudConnectorState.CONNECTING
     ConnectorState.PRE_CONNECTED -> FitCloudConnectorState.PRE_CONNECTED
     ConnectorState.CONNECTED -> FitCloudConnectorState.CONNECTED
+}
+
+private fun ConnectorError.toFitCloudConnectorError(): FitCloudConnectorError =
+    FitCloudConnectorError(
+        retryNumber = retryNumber,
+        willRetry = retryContinue,
+        detail = throwable?.message,
+    )
+
+private fun DisconnectedReason.toFitCloudDisconnectReason(): FitCloudDisconnectReason = when (this) {
+    DisconnectedReason.AUTH_LOGIN_FAILED -> FitCloudDisconnectReason.LoginRejected
+    DisconnectedReason.AUTH_BIND_FAILED -> FitCloudDisconnectReason.BindRejected
+    DisconnectedReason.BT_DISABLED -> FitCloudDisconnectReason.BluetoothDisabled
+    DisconnectedReason.DISCONNECT_DFU -> FitCloudDisconnectReason.OtaInProgress
+    DisconnectedReason.AUTO_RECONNECT_DISABLED -> FitCloudDisconnectReason.AutoReconnectDisabled
+    DisconnectedReason.ACTIVE_CLOSE -> FitCloudDisconnectReason.UserClosed
+    DisconnectedReason.INIT_STATE -> FitCloudDisconnectReason.Initializing
+    DisconnectedReason.DISCONNECT_TEMPORARY -> FitCloudDisconnectReason.TemporaryDisconnect
+    DisconnectedReason.ERROR_UNKNOWN -> FitCloudDisconnectReason.Unknown
+    else -> FitCloudDisconnectReason.Unknown
 }
 
 private fun FitCloudAutoReconnectMode.toSdkAutoReconnectMode(): AutoReconnectMode = when (this) {
