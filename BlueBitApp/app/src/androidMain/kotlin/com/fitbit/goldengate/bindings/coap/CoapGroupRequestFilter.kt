@@ -46,9 +46,23 @@ class CoapGroupRequestFilter : NativeReferenceWithCallback {
         }
     }
 
+    /**
+     * Maps BlueBit filter modes onto native GG_CoapGroupRequestFilter semantics:
+     * native group 0 means "no filtering / all handlers allowed", group 1 filters to handlers
+     * registered with group flag 1. BlueBit NONE and ALL therefore both map to native 0;
+     * GROUP_1 maps to native 1. Enum values and the default mode are unchanged.
+     */
     fun setGroupTo(mode: CoapGroupRequestFilterMode) {
         if (thisPointerWrapper != 0L) {
-            setGroup(thisPointerWrapper, mode.value)
+            setGroup(thisPointerWrapper, mode.nativeGroup)
         }
     }
+
+    private val CoapGroupRequestFilterMode.nativeGroup: Byte
+        get() = when (this) {
+            CoapGroupRequestFilterMode.NONE,
+            CoapGroupRequestFilterMode.ALL,
+            -> 0
+            CoapGroupRequestFilterMode.GROUP_1 -> 1
+        }
 }
